@@ -19,9 +19,9 @@
 | 俗名等价类归约 (`cas_synonym_cluster`) | 按并查集与确定性代表元规则在激活词典下归并俗名、IUPAC 名与错别字到标准 CAS | `POST /api/clusters/resolve` | `src/lab_cas_query/cas_synonym_cluster/equivalence_merger.py` `src/lab_cas_query/cas_synonym_cluster/contracts.py` `src/lab_cas_query/cas_synonym_cluster/service.py` | `tests/test_cas_synonym_cluster.py` |
 | 危化品词典换版 (`hazard_dict_release`) | 校验半开生效时间窗无重叠后发布、激活与回切 SQLite WAL 管控词典 | `POST /api/lexicon/publish` | `src/lab_cas_query/hazard_dict_release/lexicon_release_engine.py` `src/lab_cas_query/hazard_dict_release/contracts.py` `src/lab_cas_query/hazard_dict_release/service.py` | `tests/test_hazard_dict_release.py` |
 | 纯度槽位置信融合 (`purity_slot_binder`) | 提取等级、纯度、浓度、包装槽位并以稳定 LogSumExp 融合极端 Logits | `POST /api/purity/bind` | `src/lab_cas_query/purity_slot_binder/slot_logsumexp_binder.py` `src/lab_cas_query/purity_slot_binder/contracts.py` `src/lab_cas_query/purity_slot_binder/service.py` | `tests/test_purity_slot_binder.py` |
-| 易制毒管控与 OOD 拒识 (`restricted_term_blocker`) | 执行多规则显式优先级裁决输出冲突报告，并基于温度缩放与自由能拒识 OOD 别名 | `POST /api/blocker/evaluate` | `src/lab_cas_query/restricted_term_blocker/precursor_rule_arbiter.py` `src/lab_cas_query/restricted_term_blocker/contracts.py` `src/lab_cas_query/restricted_term_blocker/service.py` | `tests/test_restricted_term_blocker.py` |
+| 易制毒管控与 OOD 拒识 (`restricted_term_blocker`) | 执行多规则显式优先级裁决、条件化白名单包装/等级/置信度规格门控并输出冲突报告，基于温度缩放与自由能拒识 OOD 别名 | `POST /api/blocker/evaluate` | `src/lab_cas_query/restricted_term_blocker/precursor_rule_arbiter.py` `src/lab_cas_query/restricted_term_blocker/spec_gate_engine.py` `src/lab_cas_query/restricted_term_blocker/contracts.py` `src/lab_cas_query/restricted_term_blocker/service.py` | `tests/test_restricted_term_blocker.py` `tests/test_spec_gate_control.py` |
 | 束搜索表达式改写 (`formula_query_builder`) | 构造防重复循环的归一化 CAS 布尔检索表达式并随词典指纹变更自动失效旧缓存 | `POST /api/query/rewrite` | `src/lab_cas_query/formula_query_builder/beam_rewrite_engine.py` `src/lab_cas_query/formula_query_builder/contracts.py` `src/lab_cas_query/formula_query_builder/service.py` | `tests/test_formula_query_builder.py` |
-| 改写与拦截审计台账 (`chemical_rewrite_ledger`) | 在 SQLite WAL 持久化哈希链改写台账与易制毒禁搜拦截单，支持校验与原子导出 | `GET /api/audit/summary` | `src/lab_cas_query/chemical_rewrite_ledger/audit_ledger_store.py` `src/lab_cas_query/chemical_rewrite_ledger/contracts.py` `src/lab_cas_query/chemical_rewrite_ledger/service.py` | `tests/test_chemical_rewrite_ledger.py` |
+| 改写与拦截审计台账 (`chemical_rewrite_ledger`) | 在 SQLite WAL 持久化哈希链改写台账与易制毒禁搜拦截单，按受理单支持幂等重放、晚到证据改判、拦截单作废留痕、校验与原子导出 | `GET /api/audit/summary` | `src/lab_cas_query/chemical_rewrite_ledger/audit_ledger_store.py` `src/lab_cas_query/chemical_rewrite_ledger/contracts.py` `src/lab_cas_query/chemical_rewrite_ledger/service.py` | `tests/test_chemical_rewrite_ledger.py` `tests/test_acceptance_readjudication.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -37,13 +37,17 @@
 | 多字节混排与偏移映射保真 | 全角 CAS、化学上下标、希腊字母与组合音调符混排；直觉处理易导致：先做 NFKC/小写折叠再正则切词，导致回切原文 `[start, end)` 字符偏移错位 | 构建逐字符 `(raw_start, raw_end)` 投影表并聚合组合变音簇，确保每个 Span 原文切片逐字吻合 | `src/lab_cas_query/chem_span_parser/span_tokenizer.py:64` | `tests/test_chem_span_parser.py::TestChemSpanParser::test_fullwidth_cas_and_subscript_exact_raw_offsets` |
 | 束搜索预算与合法序列约束 | 束搜索偏好极短残缺改写、陷入重复子句循环或输出 `O -> I-PURITY` 非法 BIO 序列；直觉处理易导致：贪心/无惩罚解码截断槽位、重复拼接同子句或产出非法标签转移 | Wu 长度归一化 + n-gram 重复阻断束搜索 + Viterbi 硬转移掩码，保证零非法 BIO 转移 | `src/lab_cas_query/formula_query_builder/beam_rewrite_engine.py:180` | `tests/test_formula_query_builder.py::TestFormulaQueryBuilder::test_beam_search_blocks_repetition_and_avoids_short_truncation` |
 | 版本与参数变更缓存自动失效 | 危化品词典换版或策略参数调整后仍静默复用旧改写缓存，或阶段图含环；直觉处理易导致：换版为 `v2` 后仍返回 `v1` 放行表达式导致易制毒漏拦 | 阶段依赖图 DFS 环检测 + 绑定 `(lexicon_version, lexicon_digest, policy_digest)` 的缓存键并在摘要变更时自动清空陈旧项 | `src/lab_cas_query/formula_query_builder/beam_rewrite_engine.py:268` | `tests/test_formula_query_builder.py::TestFormulaQueryBuilder::test_lexicon_digest_change_invalidates_stale_rewrite_cache` |
+| 条件化白名单的规格三态门控 | 丙酮等既在易制毒目录又在教学微量白名单的试剂，只按 CAS 与规则优先级会把 500mL 教学领用一律要求许可；规格缺失时一律拦截会卡合规教学、直接放行又会放过 5L 整瓶采购 | 条件化规则按可核实包装量（mL/g 量纲归一）、等级集合与槽位绑定置信度判定 `ELIGIBLE/INELIGIBLE/UNVERIFIABLE`：满足→白名单放行、越界→回落基线管控、不可核实→`REVIEW_HOLD` 挂起 | `src/lab_cas_query/restricted_term_blocker/spec_gate_engine.py` | `tests/test_spec_gate_control.py::TestSpecGateControl` |
+| 晚到规格补录的受理单改判 | 补录规格后若新增第二条处置记录会丢失原受理单关联，直接覆盖又销毁原处置依据；直觉处理易导致：审计链断裂或旧拦截单继续生效 | `query_id` 唯一约束 + 处置指纹幂等：同结论重试不新增记录，结论变化在原行 `revision+1`、原结论快照入 `disposition_history`、从改行重封哈希链、旧拦截单置 `REVOKED` 留痕 | `src/lab_cas_query/chemical_rewrite_ledger/audit_ledger_store.py` | `tests/test_acceptance_readjudication.py::TestAcceptanceOrderReadjudication` |
 
 ## 4. 核心不变式与一致性约束
 
 - **字符偏移不变量**：任意中英/全角/上下标/组合字符混排输入，所有产出 `ChemSpan` 均满足 `raw_query[raw_start:raw_end] == raw_text`。
 - **数值精度不变量**：极端 `±500` Logits 下稳定 `LogSumExp` 与 50 位 `Decimal` 基线绝对误差 `< 1e-6`，概率和恒等于 `1.0`。
 - **换版传播不变量**：`hazard_dict_release` 切换或回切生效词典后，下游 `cas_synonym_cluster`、`restricted_term_blocker`、`formula_query_builder`（缓存自动失效）与 `chemical_rewrite_ledger` 立即一致生效新版本指纹。
-- **审计链完整性不变量**：`chemical_rewrite_ledger` 每条记录的 `entry_hash` 依赖前驱 `prev_hash` 与词典摘要，任意单行篡改均被 `verify_integrity_chain()` 检出。
+- **审计链完整性不变量**：`chemical_rewrite_ledger` 每条记录的 `entry_hash` 依赖前驱 `prev_hash`、词典摘要与改判修订证据（`revision/conclusion_fingerprint/disposition_history`），任意单行篡改或改判后未重封均被 `verify_integrity_chain()` 检出。
+- **受理单唯一性不变量**：`rewrite_audit_ledger.query_id` 受唯一索引约束，同一受理单重试不新增第二条处置记录；晚到规格补录只在原行上累加 `revision`，原处置结论与依据快照在 `disposition_history` 中永久可追溯，失效拦截单以 `REVOKED` 状态保留而非删除。
+- **规格门控保守性不变量**：条件化白名单仅在包装量、等级、绑定置信度全部可核实且满足门槛时放行；任何一项不可核实即挂起 `REVIEW_HOLD`，跨量纲（质量/容量）比较一律按不可核实处理，杜绝证据不足下的放行。
 
 ## 5. 运行边界与非目标范围
 

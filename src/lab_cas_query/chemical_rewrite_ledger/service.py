@@ -14,13 +14,14 @@ from .contracts import (
     AuditExportManifest,
     ChainVerificationResult,
     LedgerAuditSummary,
+    LedgerUpsertResult,
     PrecursorBlockTicket,
     RewriteLedgerEntry,
 )
 
 
 class ChemicalRewriteLedgerService:
-    """提供改写结果与拦截单持久化落盘、版本追溯、哈希链核验及原子导出。"""
+    """提供改写结果与拦截单持久化落盘、受理单改判、版本追溯、哈希链核验及原子导出。"""
 
     def __init__(self, db: ReagentVaultDB) -> None:
         self.db = db
@@ -35,13 +36,37 @@ class ChemicalRewriteLedgerService:
         release: LexiconRelease,
     ) -> tuple[RewriteLedgerEntry, PrecursorBlockTicket | None]:
         """写入单次检索改写台账，若命中管控拦截或 OOD 拒识则同步签发拦截单。"""
-        return self._store.append_rewrite_and_ticket(
+        outcome = self._store.upsert_rewrite_and_ticket(
             query_id=query_id,
             requester=requester,
             rewrite=rewrite,
             decision=decision,
             release=release,
         )
+        return outcome.entry, outcome.ticket
+
+    def record_or_readjudicate(
+        self,
+        query_id: str,
+        requester: str,
+        rewrite: RewriteExpressionResult,
+        decision: BlockDecision,
+        release: LexiconRelease,
+        revision_reason: str = "",
+    ) -> LedgerUpsertResult:
+        """按受理单幂等落盘：结论不变则原样重放，晚到证据改判则在原记录上修订并重封哈希链。"""
+        return self._store.upsert_rewrite_and_ticket(
+            query_id=query_id,
+            requester=requester,
+            rewrite=rewrite,
+            decision=decision,
+            release=release,
+            revision_reason=revision_reason,
+        )
+
+    def get_acceptance_order(self, query_id: str) -> RewriteLedgerEntry | None:
+        """按受理单流水号查询唯一处置记录及其完整改判历史。"""
+        return self._store.get_entry_by_query_id(query_id)
 
     def list_entries(self, lexicon_version: str | None = None, limit: int = 200) -> list[RewriteLedgerEntry]:
         """按词典版本或全量列出改写审计记录。"""
@@ -51,9 +76,10 @@ class ChemicalRewriteLedgerService:
         self,
         lexicon_version: str | None = None,
         limit: int = 200,
+        status: str | None = None,
     ) -> list[PrecursorBlockTicket]:
-        """查询已签发的易制毒/剧毒/OOD 禁搜拦截单。"""
-        return self._store.list_tickets(lexicon_version=lexicon_version, limit=limit)
+        """查询已签发的易制毒/剧毒/OOD 禁搜拦截单，可按 EFFECTIVE/REVOKED 状态过滤。"""
+        return self._store.list_tickets(lexicon_version=lexicon_version, limit=limit, status=status)
 
     def verify_integrity_chain(self) -> ChainVerificationResult:
         """核验审计链 SHA-256 前驱链接完整性。"""
@@ -81,8 +107,8 @@ class ChemicalRewriteLedgerService:
         ]
 
     def count_blocked_by_version(self) -> dict[str, int]:
-        """按危化品词典版本号统计累计触发禁搜或 OOD 拦截的请求次数。"""
+        """按危化品词典版本号统计当前仍有效（未被改判作废）的禁搜或 OOD 拦截单次数。"""
         counts: dict[str, int] = {}
-        for ticket in self._store.list_tickets(limit=100000):
+        for ticket in self._store.list_tickets(limit=100000, status="EFFECTIVE"):
             counts[ticket.lexicon_version] = counts.get(ticket.lexicon_version, 0) + 1
         return counts

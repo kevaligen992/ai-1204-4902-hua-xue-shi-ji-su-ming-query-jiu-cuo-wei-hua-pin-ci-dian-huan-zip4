@@ -26,7 +26,7 @@
       "hazard_class": "PRECURSOR_CLASS_3",
       "control_rules": [
         {"rule_id": "R-PRE3-LIC", "action": "RESTRICT_LICENSE", "priority": 60, "category": "DRUG_PRECURSOR_CLASS_3", "reason": "第三类易制毒化学品需登记购买备案"},
-        {"rule_id": "R-LAB-ALLOW-MICRO", "action": "ALLOW", "priority": 20, "category": "LAB_ALLOWLIST", "reason": "教学实验室微量白名单"}
+        {"rule_id": "R-LAB-ALLOW-MICRO", "action": "ALLOW", "priority": 20, "category": "LAB_ALLOWLIST", "reason": "教学实验室微量白名单（可核实包装、等级与绑定置信度内放行）", "conditions": {"max_packaging_value": 1000.0, "packaging_unit": "mL", "allowed_grades": ["AR", "GR", "CP", "ACS", "HPLC"], "binding_confidence_floor": 0.45}}
       ]
     },
     {

@@ -157,6 +157,53 @@ class TestEndToEndCasQuery(unittest.TestCase):
         self.assertEqual(st_tk, 200)
         self.assertEqual(body_tk["count"], 1)
 
+    def test_spec_gate_readjudication_roundtrip_over_http_dispatch(self) -> None:
+        """HTTP 分发层验证：挂起 -> 补录改判 -> 受理单查询 -> 幂等重试全链路。"""
+        self.app.releases.publish_from_json_file(SAMPLE_DIR / "hazard_dict_v2.json", activate=True)
+
+        st_hold, body_hold = self.app.dispatch(
+            "POST",
+            "/api/query/rewrite",
+            {"query": "丙酮 分析纯", "query_id": "E2E-SPEC-1", "candidate_logits": [3.0, 0.5, -1.0]},
+        )
+        self.assertEqual(st_hold, 200)
+        self.assertEqual(body_hold["decision"]["verdict_action"], "REVIEW_HOLD")
+        self.assertEqual(body_hold["ledger_entry"]["revision"], 0)
+
+        st_rej, body_rej = self.app.dispatch(
+            "POST",
+            "/api/query/readjudicate",
+            {
+                "query_id": "E2E-SPEC-1",
+                "supplement_query": "丙酮 教学领用 分析纯 500mL",
+                "candidate_logits": [3.0, 0.5, -1.0],
+            },
+        )
+        self.assertEqual(st_rej, 200)
+        self.assertEqual(body_rej["decision"]["verdict_action"], "ALLOW")
+        self.assertTrue(body_rej["ledger_meta"]["is_revision"])
+        self.assertEqual(
+            [h["verdict_action"] for h in body_rej["ledger_entry"]["disposition_history"]],
+            ["REVIEW_HOLD"],
+        )
+
+        st_order, body_order = self.app.dispatch("GET", "/api/audit/order?query_id=E2E-SPEC-1")
+        self.assertEqual(st_order, 200)
+        self.assertEqual(body_order["query_id"], "E2E-SPEC-1")
+        self.assertEqual(body_order["revision"], 1)
+
+        st_replay, body_replay = self.app.dispatch(
+            "POST",
+            "/api/query/rewrite",
+            {"query": "丙酮 教学领用 分析纯 500mL", "query_id": "E2E-SPEC-1", "candidate_logits": [3.0, 0.5, -1.0]},
+        )
+        self.assertEqual(st_replay, 200)
+        self.assertTrue(body_replay["ledger_meta"]["is_idempotent_replay"])
+        st_sum, body_sum = self.app.dispatch("GET", "/api/audit/summary")
+        self.assertEqual(st_sum, 200)
+        self.assertEqual(body_sum["summary"]["total_entries"], 1)
+        self.assertTrue(body_sum["chain"]["valid"])
+
     def test_live_threading_http_server_roundtrip(self) -> None:
         self.app.releases.publish_from_json_file(SAMPLE_DIR / "hazard_dict_v2.json", activate=True)
         server = create_http_server(self.app, host="127.0.0.1", port=0)

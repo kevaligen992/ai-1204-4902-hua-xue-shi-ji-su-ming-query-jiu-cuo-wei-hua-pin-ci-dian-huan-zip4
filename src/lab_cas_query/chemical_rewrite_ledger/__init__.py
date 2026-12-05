@@ -4,6 +4,7 @@ from .contracts import (
     AuditExportManifest,
     ChainVerificationResult,
     LedgerAuditSummary,
+    LedgerUpsertResult,
     PrecursorBlockTicket,
     RewriteLedgerEntry,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "ChainVerificationResult",
     "ChemicalRewriteLedgerService",
     "LedgerAuditSummary",
+    "LedgerUpsertResult",
     "PrecursorBlockTicket",
     "RewriteLedgerEntry",
 ]

@@ -99,6 +99,72 @@ class CalibrationSummary:
 
 
 @dataclass(frozen=True)
+class RuleEligibility:
+    """单条条件化规则基于可核实包装、等级与绑定置信度的适用性评估。"""
+
+    rule_id: str
+    action: str
+    status: str  # ELIGIBLE | INELIGIBLE | UNVERIFIABLE
+    reason_codes: tuple[str, ...]
+    packaging_value: float | None
+    packaging_unit: str | None
+    grades: tuple[str, ...]
+    binding_confidence: float | None
+    confidence_floor: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "action": self.action,
+            "status": self.status,
+            "reason_codes": list(self.reason_codes),
+            "packaging_value": self.packaging_value,
+            "packaging_unit": self.packaging_unit,
+            "grades": list(self.grades),
+            "binding_confidence": round(self.binding_confidence, 8)
+            if self.binding_confidence is not None
+            else None,
+            "confidence_floor": self.confidence_floor,
+        }
+
+
+@dataclass(frozen=True)
+class SpecGateAssessment:
+    """条件化白名单/管控规则对当前查询规格证据的完整门控评估。"""
+
+    has_conditional_rules: bool
+    hold_required: bool
+    resolved: bool
+    packaging_verified: bool
+    grades_verified: bool
+    confidence_verified: bool
+    packaging_value: float | None
+    packaging_unit: str | None
+    grades: tuple[str, ...]
+    binding_confidence: float | None
+    reason_codes: tuple[str, ...]
+    rule_eligibilities: tuple[RuleEligibility, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "has_conditional_rules": self.has_conditional_rules,
+            "hold_required": self.hold_required,
+            "resolved": self.resolved,
+            "packaging_verified": self.packaging_verified,
+            "grades_verified": self.grades_verified,
+            "confidence_verified": self.confidence_verified,
+            "packaging_value": self.packaging_value,
+            "packaging_unit": self.packaging_unit,
+            "grades": list(self.grades),
+            "binding_confidence": round(self.binding_confidence, 8)
+            if self.binding_confidence is not None
+            else None,
+            "reason_codes": list(self.reason_codes),
+            "rule_eligibilities": [item.to_dict() for item in self.rule_eligibilities],
+        }
+
+
+@dataclass(frozen=True)
 class BlockDecision:
     """单次化学试剂检索的管控裁决与易制毒拦截决策。"""
 
@@ -114,6 +180,7 @@ class BlockDecision:
     reason: str
     conflict_report: RuleConflictReport
     ood_assessment: OodAssessment
+    spec_assessment: SpecGateAssessment | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,4 +196,5 @@ class BlockDecision:
             "reason": self.reason,
             "conflict_report": self.conflict_report.to_dict(),
             "ood_assessment": self.ood_assessment.to_dict(),
+            "spec_assessment": self.spec_assessment.to_dict() if self.spec_assessment is not None else None,
         }

@@ -33,9 +33,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/lexicon/releases", "summary": "M3 列出全部已发布词典版本"},
     {"method": "POST", "path": "/api/purity/bind", "summary": "M4 纯度/规格/浓度槽位绑定与稳定 LogSumExp 融合"},
     {"method": "POST", "path": "/api/blocker/evaluate", "summary": "M5 易制毒/剧毒规则优先级裁决与 OOD 拒识"},
-    {"method": "POST", "path": "/api/query/rewrite", "summary": "M1-M7 全链路 CAS 检索表达式改写与拦截台账落盘"},
+    {"method": "POST", "path": "/api/query/rewrite", "summary": "M1-M7 全链路 CAS 检索表达式改写与拦截台账落盘（按受理单幂等）"},
+    {"method": "POST", "path": "/api/query/readjudicate", "summary": "M7 晚到规格补录在原受理单上改判并作废旧拦截单"},
+    {"method": "GET", "path": "/api/audit/order", "summary": "M7 按受理单流水号查询唯一处置记录与改判历史"},
     {"method": "GET", "path": "/api/audit/summary", "summary": "M7 改写台账汇总与哈希链完整性核验"},
-    {"method": "GET", "path": "/api/audit/tickets", "summary": "M7 查询易制毒/剧毒/OOD 禁搜拦截单"},
+    {"method": "GET", "path": "/api/audit/tickets", "summary": "M7 查询易制毒/剧毒/OOD 禁搜拦截单（含作废状态）"},
 )
 
 
@@ -59,6 +61,7 @@ class LabCasQueryApplication:
             ood_energy_threshold=self.policy.ood_energy_threshold,
             ood_similarity_floor=self.policy.ood_similarity_floor,
             action_ranks=self.policy.rule_action_ranks,
+            spec_binding_confidence_floor=self.policy.purity_default_confidence_floor,
         )
         self.builder = FormulaQueryBuilderService(
             beam_width=self.policy.beam_width,
@@ -86,8 +89,13 @@ class LabCasQueryApplication:
         query_id: str | None = None,
         candidate_logits: list[float] | None = None,
         record_audit: bool = True,
+        revision_reason: str = "",
     ) -> dict[str, Any]:
-        """跨 M1..M7 执行端到端试剂检索纠错、危化品规则拦截、表达式改写与台账落盘。"""
+        """跨 M1..M7 执行端到端试剂检索纠错、危化品规则拦截、表达式改写与台账落盘。
+
+        同一受理单 ``query_id`` 重试时按处置指纹幂等处理：结论不变不新增第二条处置记录；
+        晚到规格补录导致结论变化时在原受理单上改判、重封哈希链并作废旧拦截单。
+        """
         qid = query_id or f"Q-{uuid.uuid4().hex[:10].upper()}"
         active_release = self.releases.get_active_release()
         parsed = self.parser.parse_query(raw_query)
@@ -110,16 +118,23 @@ class LabCasQueryApplication:
 
         ledger_entry_dict: dict[str, Any] | None = None
         ticket_dict: dict[str, Any] | None = None
+        ledger_meta: dict[str, Any] | None = None
         if record_audit:
-            entry, ticket = self.ledger.record_execution(
+            outcome = self.ledger.record_or_readjudicate(
                 query_id=qid,
                 requester=requester,
                 rewrite=rewrite,
                 decision=decision,
                 release=active_release,
+                revision_reason=revision_reason,
             )
-            ledger_entry_dict = entry.to_dict()
-            ticket_dict = ticket.to_dict() if ticket is not None else None
+            ledger_entry_dict = outcome.entry.to_dict()
+            ticket_dict = outcome.ticket.to_dict() if outcome.ticket is not None else None
+            ledger_meta = {
+                "is_revision": outcome.is_revision,
+                "is_idempotent_replay": outcome.is_idempotent_replay,
+                "revoked_tickets": [ticket.to_dict() for ticket in outcome.revoked_tickets],
+            }
 
         return {
             "query_id": qid,
@@ -136,7 +151,35 @@ class LabCasQueryApplication:
             "rewrite": rewrite.to_dict(),
             "ledger_entry": ledger_entry_dict,
             "block_ticket": ticket_dict,
+            "ledger_meta": ledger_meta,
         }
+
+    def readjudicate_acceptance_order(
+        self,
+        query_id: str,
+        supplement_query: str,
+        requester: str = "lab-client",
+        candidate_logits: list[float] | None = None,
+        revision_reason: str = "LATE_SPEC_EVIDENCE_READJUDICATION",
+    ) -> dict[str, Any]:
+        """对晚到规格补录的原受理单重新裁决，原处置结论停用但依据快照仍可追溯。"""
+        existing = self.ledger.get_acceptance_order(query_id)
+        if existing is None:
+            raise LookupError(f"Acceptance order not found for query_id: {query_id}")
+        result = self.execute_full_rewrite(
+            raw_query=supplement_query,
+            requester=requester,
+            query_id=query_id,
+            candidate_logits=candidate_logits,
+            record_audit=True,
+            revision_reason=revision_reason,
+        )
+        result["original_order"] = {
+            "entry_id": existing.entry_id,
+            "recorded_at": existing.recorded_at,
+            "revision": existing.revision,
+        }
+        return result
 
     def dispatch(
         self,
@@ -255,14 +298,40 @@ class LabCasQueryApplication:
                 query_id = body.get("query_id")
                 logits = body.get("candidate_logits")
                 record_audit = bool(body.get("record_audit", True))
+                revision_reason = str(body.get("revision_reason", ""))
                 result = self.execute_full_rewrite(
                     raw_query=query_text,
                     requester=requester,
                     query_id=str(query_id) if query_id else None,
                     candidate_logits=logits,
                     record_audit=record_audit,
+                    revision_reason=revision_reason,
                 )
                 return 200, result
+
+            if verb == "POST" and route == "/api/query/readjudicate":
+                order_id = str(body.get("query_id", "")).strip()
+                supplement_query = str(body.get("supplement_query", body.get("query", "")))
+                requester = str(body.get("requester", "http-client"))
+                logits = body.get("candidate_logits")
+                revision_reason = str(body.get("revision_reason", "LATE_SPEC_EVIDENCE_READJUDICATION"))
+                result = self.readjudicate_acceptance_order(
+                    query_id=order_id,
+                    supplement_query=supplement_query,
+                    requester=requester,
+                    candidate_logits=logits,
+                    revision_reason=revision_reason,
+                )
+                return 200, result
+
+            if verb == "GET" and route == "/api/audit/order":
+                order_id = qs.get("query_id", [""])[0].strip()
+                if not order_id:
+                    return 400, {"error": "BAD_REQUEST", "detail": "query_id is required"}
+                entry = self.ledger.get_acceptance_order(order_id)
+                if entry is None:
+                    return 404, {"error": "RESOURCE_NOT_FOUND", "detail": f"query_id not found: {order_id}"}
+                return 200, entry.to_dict()
 
             if verb == "GET" and route == "/api/audit/summary":
                 summary = self.ledger.get_summary()
@@ -271,7 +340,8 @@ class LabCasQueryApplication:
 
             if verb == "GET" and route == "/api/audit/tickets":
                 ver = qs.get("version", [None])[0]
-                tickets = self.ledger.list_block_tickets(lexicon_version=ver)
+                status = qs.get("status", [None])[0]
+                tickets = self.ledger.list_block_tickets(lexicon_version=ver, status=status)
                 return 200, {"count": len(tickets), "tickets": [t.to_dict() for t in tickets]}
 
             return 404, {"error": "NOT_FOUND", "method": verb, "path": route}

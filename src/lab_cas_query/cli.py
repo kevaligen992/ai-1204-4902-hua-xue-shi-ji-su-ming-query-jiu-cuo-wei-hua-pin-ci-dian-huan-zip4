@@ -207,8 +207,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--query-id", default=None, help="可选查询流水号")
     p_res.add_argument("--logits", default=None, help="可选逗号分隔候选 Logits，例如 3.2,0.5,-1.0")
 
+    p_rej = sub.add_parser("readjudicate", help="对晚到规格补录的原受理单在原记录上改判")
+    p_rej.add_argument("--query-id", required=True, help="原受理单流水号")
+    p_rej.add_argument("--query", required=True, help="补充规格后的完整化学检索词")
+    p_rej.add_argument("--requester", default="cli-user", help="发起补录改判的实验员或系统标识")
+    p_rej.add_argument("--logits", default=None, help="可选逗号分隔候选 Logits")
+    p_rej.add_argument("--reason", default="LATE_SPEC_EVIDENCE_READJUDICATION", help="改判原因")
+
     p_aud = sub.add_parser("audit", help="核验审计哈希链、查询禁搜拦截单或原子导出 JSON 审计包")
     p_aud.add_argument("--version", default=None, help="按词典版本号过滤台账与拦截单")
+    p_aud.add_argument("--status", default=None, choices=["EFFECTIVE", "REVOKED"], help="按拦截单状态过滤")
     p_aud.add_argument("--export", default=None, help="可选原子导出 JSON 文件路径")
     return parser
 
@@ -276,10 +284,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
+        if args.command == "readjudicate":
+            parsed_logits = (
+                [float(tok.strip()) for tok in args.logits.split(",") if tok.strip()]
+                if args.logits
+                else None
+            )
+            result = app.readjudicate_acceptance_order(
+                query_id=args.query_id,
+                supplement_query=args.query,
+                requester=args.requester,
+                candidate_logits=parsed_logits,
+                revision_reason=args.reason,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
         if args.command == "audit":
             summary = app.ledger.get_summary().to_dict()
             chain = app.ledger.verify_integrity_chain().to_dict()
-            tickets = [t.to_dict() for t in app.ledger.list_block_tickets(lexicon_version=args.version)]
+            tickets = [
+                t.to_dict()
+                for t in app.ledger.list_block_tickets(lexicon_version=args.version, status=args.status)
+            ]
             manifest = (
                 app.ledger.export_audit_json(args.export, lexicon_version=args.version).to_dict()
                 if args.export

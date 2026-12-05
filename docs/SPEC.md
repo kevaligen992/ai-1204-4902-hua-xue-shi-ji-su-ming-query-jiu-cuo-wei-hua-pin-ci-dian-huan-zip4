@@ -12,9 +12,9 @@
 2. **`chem_span_parser` (M1)**：输出 `ParsedQueryResult`，包含 `normalized_query`、逐字对齐原文 `[raw_start, raw_end)` 的 `ChemSpan` 列表及 `CasValidationResult`。
 3. **`cas_synonym_cluster` (M2)**：消费 `ParsedQueryResult` 与当前激活 `LexiconRelease`，输出 `CasResolutionResult`（含 `canonical_cas`、`match_method`、`best_similarity` 与候选列表）。
 4. **`purity_slot_binder` (M4)**：消费 `ParsedQueryResult` 与可选 `candidate_logits`，输出 `PurityBindingResult`（规范化等级、纯度下限、浓度、包装量与 `SlotFusionMetrics`）。
-5. **`restricted_term_blocker` (M5)**：消费 `CasResolutionResult`、`LexiconRelease` 与 `PurityBindingResult`，输出 `BlockDecision`（最终裁决动作 `verdict_action`、`RuleConflictReport` 与 `OodAssessment`）。
+5. **`restricted_term_blocker` (M5)**：消费 `CasResolutionResult`、`LexiconRelease` 与 `PurityBindingResult`，先执行条件化规则规格门控（包装量、等级、绑定置信度），再输出 `BlockDecision`（最终裁决动作 `verdict_action`、`SpecGateAssessment`、`RuleConflictReport` 与 `OodAssessment`）。
 6. **`formula_query_builder` (M6)**：消费 M1/M2/M3/M4/M5 契约对象，校验管线 DAG 无环，按 `(normalized_query, lexicon_version, lexicon_digest, policy_digest, beam_signature)` 检索或淘汰指纹缓存，输出 `RewriteExpressionResult`。
-7. **`chemical_rewrite_ledger` (M7)**：在单个 SQLite WAL 事务内原子写入 `rewrite_audit_ledger` 哈希链记录；若 `decision.is_blocked == True`，同步签发并落盘 `PrecursorBlockTicket`。
+7. **`chemical_rewrite_ledger` (M7)**：在单个 SQLite WAL 事务内原子写入 `rewrite_audit_ledger` 哈希链记录，按受理单 `query_id` 唯一约束支持幂等重放与晚到证据改判（原处置结论入 `disposition_history`、哈希链自重封、旧拦截单作废留痕）；若 `decision.is_blocked == True`，同步签发并落盘 `PrecursorBlockTicket`。
 
 ---
 
@@ -68,6 +68,17 @@
 - BIO 转移硬掩码约束：`O` 或序列起点严禁转移至任意 `I-*`；`B-X`/`I-X` 仅允许转移至同实体类型 `I-X`、任意 `B-*` 或 `O`。
 - 缓存失效键由 `(normalized_query, lexicon_version, lexicon_digest, policy_digest, beam_signature)` 经 SHA-256 构造；检测到 `lexicon_digest` 变化即主动清除全部旧摘要条目。
 
+### 2.7 条件化白名单规格门控与受理单改判（M5 / M7）
+
+- 条件化规则 `RuleConditions` 携带三道可核实门槛：包装量上限 `(max_packaging_value, packaging_unit)`、允许等级集合 `allowed_grades`、绑定置信度下限 `binding_confidence_floor`（缺省回退策略参数 `purity_default_confidence_floor`）。
+- 包装量按容量/质量量纲分别归一：`VOLUME_TO_ML = {mL:1, μL:1e-3, L:1e3}`、`MASS_TO_G = {mg:1e-3, g:1, kg:1e3}`；跨量纲（如以 `g` 申报 `mL` 门槛）不得放行，判为不可核实。
+- 单条条件化规则适用性为三态确定判定：
+  - `ELIGIBLE`：各门槛均有可核实证据且全部满足，规则进入显式全序裁决池；硬性禁搜/禁购动作（`BLOCK_BAN`、`BLOCK_PRECURSOR`）始终保留，不被豁免覆盖；
+  - `INELIGIBLE`：存在可核实但越界的证据（如 `5000mL > 1000mL`、等级不在白名单），该规则剔除出裁决池，回落基线管控规则；
+  - `UNVERIFIABLE`：证据缺失或绑定置信度低于门槛；若不存在任何 `ELIGIBLE` 条件化规则，整体 `hold_required=True`，输出 `verdict_action="REVIEW_HOLD"`（`is_blocked=False`），既不一律拦截合规教学也不直接放过整瓶采购。
+- 受理单改判以 `query_id` 为唯一键：处置指纹 `conclusion_fingerprint = SHA-256(canonical_cas, lexicon_version/digest, verdict_action, is_blocked, is_ood, winning_rule_id, spec_gate)`；指纹相同的重试原样返回（`is_idempotent_replay=True`），不新增第二条处置记录；指纹变化则在原行上 `revision += 1`、原结论快照追加至 `disposition_history`，并从该行起重算全部 `prev_hash/entry_hash` 完成哈希链重封。
+- 改判导致拦截结论失效时，原 `block_tickets` 行置 `status='REVOKED'` 并记录 `revoked_reason/revoked_at`，行数据保留可追溯；汇总同时给出 `ticket_count/effective_ticket_count/revoked_ticket_count`。
+
 ---
 
 ## 3. 退化与异常原因码清单
@@ -82,4 +93,10 @@
 | `UNRESOLVED_CHEMICAL_ENTITY` | M5 | 激活词典内无精确或合格模糊匹配 | 触发 `OOD_REJECTED` 拒识并签发拦截单 |
 | `LOW_LEXICON_SIMILARITY` | M5 | 最高字符相似度低于配置下限 | 触发 `OOD_REJECTED` 拒识 |
 | `HIGH_OOD_ENERGY` | M5 | 自由能分数高于 OOD 能量阈值 | 触发 `OOD_REJECTED` 拒识 |
+| `PACKAGING_SPEC_UNVERIFIABLE` | M5 | 条件化白名单要求包装量但查询无容量包装槽位或量纲不可比 | 挂起 `REVIEW_HOLD` 人工补录规格 |
+| `PACKAGING_DIMENSION_MISMATCH` | M5 | 申报包装量纲（质量/容量）与规则门槛量纲不一致 | 挂起 `REVIEW_HOLD`，禁止跨量纲放行 |
+| `PACKAGING_EXCEEDS_ALLOWLIST(v>limit)` | M5 | 可核实包装量超出白名单上限（如 5000mL>1000mL） | 白名单规则判 `INELIGIBLE`，回落基线许可/拦截 |
+| `GRADE_SPEC_UNVERIFIABLE` | M5 | 规则约束等级但查询未绑定任何等级槽位 | 挂起 `REVIEW_HOLD` |
+| `GRADE_OUTSIDE_ALLOWLIST(grades)` | M5 | 可核实等级不在条件化规则允许集合内 | 白名单规则判 `INELIGIBLE`，回落基线管控 |
+| `BINDING_CONFIDENCE_BELOW_FLOOR(conf<floor)` | M5 | 规格槽位与试剂实体绑定置信度低于门槛 | 证据不可信，挂起 `REVIEW_HOLD` |
 | `Cyclic stage dependency detected` | M6 | 管线依赖图存在环 | 抛出 `ValueError` 并附带环路径 |

@@ -8,7 +8,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class RewriteLedgerEntry:
-    """持久化在 SQLite WAL 中的单条改写与拦截审计链记录。"""
+    """持久化在 SQLite WAL 中的单条改写与拦截审计链记录（同一受理单 query_id 唯一）。"""
 
     entry_id: str
     query_id: str
@@ -25,6 +25,9 @@ class RewriteLedgerEntry:
     prev_hash: str
     entry_hash: str
     recorded_at: str
+    revision: int = 0
+    conclusion_fingerprint: str = ""
+    disposition_history: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +46,9 @@ class RewriteLedgerEntry:
             "prev_hash": self.prev_hash,
             "entry_hash": self.entry_hash,
             "recorded_at": self.recorded_at,
+            "revision": self.revision,
+            "conclusion_fingerprint": self.conclusion_fingerprint,
+            "disposition_history": [dict(item) for item in self.disposition_history],
         }
 
 
@@ -63,6 +69,9 @@ class PrecursorBlockTicket:
     lexicon_digest: str
     conflict_summary: dict[str, Any]
     created_at: str
+    status: str = "EFFECTIVE"
+    revoked_reason: str = ""
+    revoked_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +88,29 @@ class PrecursorBlockTicket:
             "lexicon_digest": self.lexicon_digest,
             "conflict_summary": dict(self.conflict_summary),
             "created_at": self.created_at,
+            "status": self.status,
+            "revoked_reason": self.revoked_reason,
+            "revoked_at": self.revoked_at,
+        }
+
+
+@dataclass(frozen=True)
+class LedgerUpsertResult:
+    """同一受理单台账写入/改判结果，保证重试幂等且不新增第二条处置记录。"""
+
+    entry: RewriteLedgerEntry
+    ticket: PrecursorBlockTicket | None
+    is_revision: bool
+    is_idempotent_replay: bool
+    revoked_tickets: tuple[PrecursorBlockTicket, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry": self.entry.to_dict(),
+            "block_ticket": self.ticket.to_dict() if self.ticket is not None else None,
+            "is_revision": self.is_revision,
+            "is_idempotent_replay": self.is_idempotent_replay,
+            "revoked_tickets": [ticket.to_dict() for ticket in self.revoked_tickets],
         }
 
 
@@ -109,6 +141,9 @@ class LedgerAuditSummary:
     ood_entries: int
     cache_hit_entries: int
     ticket_count: int
+    effective_ticket_count: int
+    revoked_ticket_count: int
+    revised_entry_count: int
     by_lexicon_version: dict[str, int]
     by_verdict_action: dict[str, int]
     chain_valid: bool
@@ -120,6 +155,9 @@ class LedgerAuditSummary:
             "ood_entries": self.ood_entries,
             "cache_hit_entries": self.cache_hit_entries,
             "ticket_count": self.ticket_count,
+            "effective_ticket_count": self.effective_ticket_count,
+            "revoked_ticket_count": self.revoked_ticket_count,
+            "revised_entry_count": self.revised_entry_count,
             "by_lexicon_version": dict(self.by_lexicon_version),
             "by_verdict_action": dict(self.by_verdict_action),
             "chain_valid": self.chain_valid,

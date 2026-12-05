@@ -6,6 +6,8 @@ from .contracts import (
     OodAssessment,
     RuleConflictItem,
     RuleConflictReport,
+    RuleEligibility,
+    SpecGateAssessment,
 )
 from .service import RestrictedTermBlockerService
 
@@ -16,4 +18,6 @@ __all__ = [
     "RestrictedTermBlockerService",
     "RuleConflictItem",
     "RuleConflictReport",
+    "RuleEligibility",
+    "SpecGateAssessment",
 ]

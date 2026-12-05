@@ -7,6 +7,45 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class RuleConditions:
+    """条件化管控/豁免规则的可核实门槛（如教学微量白名单的包装量、等级与绑定置信度约束）。"""
+
+    max_packaging_value: float | None = None
+    packaging_unit: str | None = None
+    allowed_grades: tuple[str, ...] = field(default_factory=tuple)
+    binding_confidence_floor: float | None = None
+
+    def is_conditional(self) -> bool:
+        return (
+            self.max_packaging_value is not None
+            or bool(self.allowed_grades)
+            or self.binding_confidence_floor is not None
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "max_packaging_value": self.max_packaging_value,
+            "packaging_unit": self.packaging_unit,
+            "allowed_grades": list(self.allowed_grades),
+            "binding_confidence_floor": self.binding_confidence_floor,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "RuleConditions":
+        if not data:
+            return cls()
+        raw_value = data.get("max_packaging_value")
+        raw_unit = data.get("packaging_unit")
+        raw_floor = data.get("binding_confidence_floor")
+        return cls(
+            max_packaging_value=float(raw_value) if raw_value is not None else None,
+            packaging_unit=str(raw_unit).strip() if raw_unit is not None else None,
+            allowed_grades=tuple(str(item).strip().upper() for item in data.get("allowed_grades", []) if str(item).strip()),
+            binding_confidence_floor=float(raw_floor) if raw_floor is not None else None,
+        )
+
+
+@dataclass(frozen=True)
 class HazardRuleEntry:
     """绑定在特定化学品上的单条监管管控规则。"""
 
@@ -15,6 +54,7 @@ class HazardRuleEntry:
     priority: int
     category: str
     reason: str
+    conditions: RuleConditions = field(default_factory=RuleConditions)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -23,6 +63,7 @@ class HazardRuleEntry:
             "priority": self.priority,
             "category": self.category,
             "reason": self.reason,
+            "conditions": self.conditions.to_dict(),
         }
 
     @classmethod
@@ -33,6 +74,7 @@ class HazardRuleEntry:
             priority=int(data.get("priority", 0)),
             category=str(data.get("category", "GENERAL")),
             reason=str(data.get("reason", "")),
+            conditions=RuleConditions.from_dict(data.get("conditions")),
         )
 
 

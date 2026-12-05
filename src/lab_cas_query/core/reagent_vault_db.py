@@ -167,7 +167,10 @@ CREATE TABLE IF NOT EXISTS rewrite_audit_ledger (
     prev_hash TEXT NOT NULL,
     entry_hash TEXT NOT NULL,
     payload_json TEXT NOT NULL,
-    recorded_at TEXT NOT NULL
+    recorded_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    conclusion_fingerprint TEXT NOT NULL DEFAULT '',
+    disposition_history_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS block_tickets (
@@ -183,12 +186,29 @@ CREATE TABLE IF NOT EXISTS block_tickets (
     lexicon_version TEXT NOT NULL,
     lexicon_digest TEXT NOT NULL,
     conflict_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'EFFECTIVE',
+    revoked_reason TEXT NOT NULL DEFAULT '',
+    revoked_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_version ON rewrite_audit_ledger(lexicon_version);
+CREATE INDEX IF NOT EXISTS idx_ledger_query ON rewrite_audit_ledger(query_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_query_unique ON rewrite_audit_ledger(query_id);
 CREATE INDEX IF NOT EXISTS idx_ticket_cas ON block_tickets(canonical_cas);
+CREATE INDEX IF NOT EXISTS idx_ticket_query ON block_tickets(query_id);
 """
+
+
+# 已存在数据库的幂等轻量迁移：补齐受理单改判所需列、唯一索引与拦截单状态列。
+MIGRATION_SQL = (
+    "ALTER TABLE rewrite_audit_ledger ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE rewrite_audit_ledger ADD COLUMN conclusion_fingerprint TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE rewrite_audit_ledger ADD COLUMN disposition_history_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE block_tickets ADD COLUMN status TEXT NOT NULL DEFAULT 'EFFECTIVE'",
+    "ALTER TABLE block_tickets ADD COLUMN revoked_reason TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE block_tickets ADD COLUMN revoked_at TEXT NOT NULL DEFAULT ''",
+)
 
 
 class ReagentVaultDB:
@@ -216,6 +236,20 @@ class ReagentVaultDB:
     def initialize(self) -> None:
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._apply_migrations(conn)
+
+    def _apply_migrations(self, conn: sqlite3.Connection) -> None:
+        table_columns: dict[str, set[str]] = {}
+        for table_name in ("block_tickets", "rewrite_audit_ledger"):
+            table_columns[table_name] = {
+                str(row["name"])
+                for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+            }
+        for statement in MIGRATION_SQL:
+            target_table = statement.split("ALTER TABLE")[1].split("ADD COLUMN")[0].strip()
+            column_name = statement.split("ADD COLUMN")[1].split()[0]
+            if column_name not in table_columns.get(target_table, set()):
+                conn.execute(statement)
 
     @contextlib.contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
